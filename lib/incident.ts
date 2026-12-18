@@ -183,7 +183,18 @@ export function toExportJson(r: IncidentReport): string {
   return JSON.stringify({ formato: "gerador-relatorios-incidente", versao: 1, exportadoEm: new Date().toISOString(), relatorio: r }, null, 2);
 }
 
-function str(v: unknown, fallback = ""): string { return typeof v === "string" ? v : fallback; }
+function str(v: unknown, fallback = ""): string { return typeof v === "string" ? v.slice(0, 20000) : fallback; }
+
+/** Ids importados podem vir duplicados — editar um item mexeria em todos
+ *  com o mesmo id (e quebra as keys do React). Regenera os repetidos. */
+function dedupeIds<T extends { id: string }>(items: T[], prefix: string): T[] {
+  const seen = new Set<string>();
+  return items.map((item, i) => {
+    if (!item.id || seen.has(item.id)) return { ...item, id: `${prefix}-import-${i}-${uid(prefix)}` };
+    seen.add(item.id);
+    return item;
+  });
+}
 
 /** Lê JSON exportado (ou o relatório puro) e saneia os campos. Lança Error se inválido. */
 export function parseImportedJson(text: string): IncidentReport {
@@ -195,21 +206,21 @@ export function parseImportedJson(text: string): IncidentReport {
   const base = emptyReport();
   const severity = SEVERITIES.includes(o.severity as Severity) ? (o.severity as Severity) : base.severity;
   const status = STATUSES.includes(o.status as IncidentStatus) ? (o.status as IncidentStatus) : base.status;
-  const timeline = Array.isArray(o.timeline) ? o.timeline.map((e, i) => {
+  const timeline = Array.isArray(o.timeline) ? dedupeIds(o.timeline.slice(0, 500).map((e, i) => {
     const ev = (e ?? {}) as Record<string, unknown>;
     return { id: str(ev.id, `ev-import-${i}`), at: str(ev.at), title: str(ev.title), detail: str(ev.detail) };
-  }) : base.timeline;
-  const checklist = Array.isArray(o.checklist) ? o.checklist.map((c, i) => {
+  }), "ev") : base.timeline;
+  const checklist = Array.isArray(o.checklist) ? dedupeIds(o.checklist.slice(0, 500).map((c, i) => {
     const it = (c ?? {}) as Record<string, unknown>;
     return { id: str(it.id, `chk-import-${i}`), label: str(it.label), done: it.done === true };
-  }).filter((c) => c.label) : base.checklist;
-  const actions = Array.isArray(o.actions) ? o.actions.map((a, i) => {
+  }), "chk").filter((c) => c.label) : base.checklist;
+  const actions = Array.isArray(o.actions) ? dedupeIds(o.actions.slice(0, 500).map((a, i) => {
     const ac = (a ?? {}) as Record<string, unknown>;
     return {
       id: str(ac.id, `acao-import-${i}`), title: str(ac.title), owner: str(ac.owner), due: str(ac.due),
       status: ACTION_STATUSES.includes(ac.status as ActionStatus) ? (ac.status as ActionStatus) : "Pendente" as ActionStatus,
     };
-  }) : base.actions;
+  }), "acao") : base.actions;
   return {
     id: str(o.id, base.id), title: str(o.title), severity, status,
     startedAt: str(o.startedAt), detectedAt: str(o.detectedAt), resolvedAt: str(o.resolvedAt),

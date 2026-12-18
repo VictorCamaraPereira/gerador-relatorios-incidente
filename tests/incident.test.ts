@@ -103,3 +103,18 @@ describe("exportar / importar JSON", () => {
     expect(() => parseImportedJson("42")).toThrow();
   });
 });
+
+describe("importação hostil", () => {
+  it("ids duplicados são regenerados e listas têm teto", () => {
+    const back = parseImportedJson(JSON.stringify({
+      title: "X",
+      timeline: Array.from({ length: 600 }, () => ({ id: "mesmo", at: "", title: "ev", detail: "" })),
+      checklist: [{ id: "c", label: "a", done: false }, { id: "c", label: "b", done: true }],
+      actions: [{ id: "a", title: "1" }, { id: "a", title: "2" }],
+    }));
+    expect(back.timeline).toHaveLength(500);
+    expect(new Set(back.timeline.map((e) => e.id)).size).toBe(500);
+    expect(new Set(back.checklist.map((c) => c.id)).size).toBe(2);
+    expect(new Set(back.actions.map((a) => a.id)).size).toBe(2);
+  });
+});

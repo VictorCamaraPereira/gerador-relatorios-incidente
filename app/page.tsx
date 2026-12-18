@@ -8,7 +8,8 @@ import {
 } from "../lib/incident";
 import { generatePdf } from "../lib/pdf";
 import {
-  AuthError, currentUser, dataKey, login, logout, migrateLegacy, register,
+  AuthError, buscarDados, coletarRelatoriosLegados, currentUser, dataKey,
+  login, logout, migrateLegacy, register, salvarDadosRemotos,
   type PublicUser,
 } from "../lib/auth";
 
@@ -30,7 +31,7 @@ export default function Page() {
   const [saved, setSaved] = useState<SavedReport[]>([]);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // --- Conta + login (local, relatórios isolados por usuário) ---
+  // --- Conta + login (servidor, relatórios sincronizados por conta) ---
   const [usuario, setUsuario] = useState<PublicUser | null>(null);
   const [carregandoAuth, setCarregandoAuth] = useState(true);
   const [modoAuth, setModoAuth] = useState<"entrar" | "criar">("entrar");
@@ -38,22 +39,32 @@ export default function Page() {
   const [authErro, setAuthErro] = useState("");
   const [enviandoAuth, setEnviandoAuth] = useState(false);
 
-  const abrirConta = (user: PublicUser) => {
+  const abrirConta = async (user: PublicUser) => {
     migrateLegacy(localStorage, LEGACY_DRAFT_KEY, user.id, "rascunho");
+    // Relatórios legados deste aparelho sobem pro banco na 1ª entrada;
+    // o rascunho continua local (é rascunho).
+    const legado = coletarRelatoriosLegados(localStorage, user.email, user.id);
     setUsuario(user);
     setReport(exampleReport());
     setHasDraft(Boolean(localStorage.getItem(dataKey(user.id, "rascunho"))));
+    let lista: SavedReport[] = [];
     try {
-      const raw = localStorage.getItem(dataKey(user.id, "relatorios"));
-      const lista = raw ? (JSON.parse(raw) as SavedReport[]) : [];
-      setSaved(Array.isArray(lista) ? lista : []);
-    } catch { setSaved([]); }
-    setNotice(`Prontuário de ${user.name} aberto — só a tua conta vê esses relatórios, mano.`);
+      const remoto = await buscarDados<{ relatorios?: unknown }>();
+      if (Array.isArray(remoto?.relatorios)) lista = remoto.relatorios as SavedReport[];
+      else if (Array.isArray(legado)) {
+        lista = legado as SavedReport[];
+        await salvarDadosRemotos({ relatorios: lista });
+      }
+    } catch {
+      if (Array.isArray(legado)) lista = legado as SavedReport[];
+    }
+    setSaved(lista);
+    setNotice(`Prontuário de ${user.name} aberto — só a tua conta vê esses relatórios, em qualquer aparelho, mano.`);
   };
 
   useEffect(() => {
-    currentUser(localStorage)
-      .then((user) => { if (user) abrirConta(user); })
+    currentUser()
+      .then(async (user) => { if (user) await abrirConta(user); })
       .finally(() => setCarregandoAuth(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -62,17 +73,17 @@ export default function Page() {
     setAuthErro(""); setEnviandoAuth(true);
     try {
       const user = modoAuth === "criar"
-        ? await register(localStorage, authForm.nome, authForm.email, authForm.senha)
-        : await login(localStorage, authForm.email, authForm.senha);
+        ? await register(authForm.nome, authForm.email, authForm.senha)
+        : await login(authForm.email, authForm.senha);
       setAuthForm({ nome: "", email: "", senha: "" });
-      abrirConta(user);
+      await abrirConta(user);
     } catch (e) {
       setAuthErro(e instanceof AuthError ? e.message : "Deu ruim aqui, tenta de novo.");
     } finally { setEnviandoAuth(false); }
   };
 
   const sair = async () => {
-    await logout(localStorage);
+    await logout();
     setUsuario(null); setSaved([]); setHasDraft(false);
     setReport(exampleReport());
     setNotice("Sessão encerrada. Teus relatórios continuam guardados na tua conta.");
@@ -89,7 +100,7 @@ export default function Page() {
     if (!usuario) return;
     localStorage.setItem(dataKey(usuario.id, "rascunho"), toExportJson(report));
     setHasDraft(true);
-    setNotice("Rascunho salvo na tua conta, neste navegador. Nada foi enviado para servidor.");
+    setNotice("Rascunho salvo neste navegador (rascunho é local; relatório arquivado sincroniza na tua conta).");
   };
   const loadDraft = () => {
     if (!usuario) return;
@@ -103,7 +114,10 @@ export default function Page() {
   const persistSaved = (lista: SavedReport[]) => {
     if (!usuario) return;
     setSaved(lista);
-    localStorage.setItem(dataKey(usuario.id, "relatorios"), JSON.stringify(lista));
+    // Arquivado = dado da conta: vai pro banco e sincroniza.
+    void salvarDadosRemotos({ relatorios: lista }).catch(() => {
+      setNotice("Não consegui sincronizar com o servidor agora — confere a internet e arquiva de novo, mano.");
+    });
   };
   const saveToMine = () => {
     if (!usuario) return;
@@ -176,7 +190,7 @@ export default function Page() {
       {carregandoAuth ? (
         <main className="auth-wrap"><section className="auth-ficha" aria-label="Carregando">
           <div className="rotulo-auth">Triagem</div><h2>Conferindo a pulseira…</h2>
-          <p>Vendo se já tem sessão aberta neste navegador.</p>
+          <p>Vendo se já tem sessão aberta na tua conta.</p>
         </section></main>
       ) : !usuario ? (
         <main className="auth-wrap">
@@ -185,9 +199,9 @@ export default function Page() {
             <div className="rotulo-auth">Identificação do plantonista</div>
             <h2>{modoAuth === "criar" ? "Criar conta" : "Entrar nos teus relatórios"}</h2>
             <p>
-              Cada conta tem os <strong>próprios relatórios isolados</strong> neste navegador —
-              ninguém vê o prontuário do outro. Senha guardada só com hash + salt (PBKDF2),
-              nunca em texto puro, e nada sai daqui pra servidor.
+              Cada conta tem os <strong>próprios relatórios isolados</strong>, sincronizados
+              entre celular e PC — ninguém vê o prontuário do outro. Senha guardada só
+              como hash com salt no servidor, nunca em texto puro.
             </p>
             <form className="auth-form" onSubmit={(e) => { e.preventDefault(); void enviarAuth(); }}>
               {modoAuth === "criar" && (
@@ -426,9 +440,9 @@ export default function Page() {
       </main>
 
       <footer className="rodape">
-        Projeto de portfólio (Next.js + TypeScript). Conta local com senha em hash (PBKDF2 + salt);
-        rascunho e relatórios arquivados ficam isolados por usuário no localStorage deste navegador
-        e o PDF/JSON são gerados localmente — nenhum dado de incidente sai daqui.
+        Projeto de portfólio (Next.js + TypeScript). Conta no servidor com senha só como hash com salt;
+        relatórios arquivados ficam na tua conta (banco privado) e sincronizam entre aparelhos,
+        o rascunho fica neste navegador e o PDF/JSON são gerados localmente.
       </footer>
       </>
       )}

@@ -6,8 +6,10 @@ incidente em um relatório profissional, consistente e exportável — com ident
 ficha pautada, pulseira de classificação e carimbo de severidade. Nada de neon futurista.
 
 > O exemplo que abre na tela é **100% fictício** (empresa, pessoas e incidente inventados).
-> Nenhum dado real de cliente ou incidente está neste projeto, e **nada sai do navegador**:
-> rascunho em `localStorage`, PDF e JSON gerados localmente.
+> Nenhum dado real de cliente ou incidente está neste projeto. Relatórios
+> **arquivados** ficam na tua conta no servidor (banco privado, sincronizando
+> entre aparelhos); o **rascunho** fica em `localStorage` e o PDF/JSON são
+> gerados localmente.
 
 ## O que ele faz
 
@@ -49,7 +51,8 @@ app/
   page.tsx       # formulário guiado + prévia do prontuário (client component)
   globals.css    # identidade “prontuário de emergência”
 lib/
-  auth.ts        # conta/login local (PBKDF2 + salt, sessão, isolamento)
+  auth.ts        # cliente da API: conta, sessão, sincronização, rascunho local
+  banco.ts       # contas/sessões/dados no Blob privado (ETag+retry)
   incident.ts    # modelo, exemplo fictício, validação, métricas, JSON importar/exportar
   pdf.ts         # gerador de PDF 1.4 sem dependências (paginação, WinAnsi, xref)
 tests/
@@ -66,18 +69,33 @@ tests/
   inclusive se os offsets do `xref` apontam para os objetos certos.
 - **Importação defensiva**: JSON importado é saneado campo a campo (severidade/status inválidos
   caem para padrões, listas quebradas não derrubam a tela).
-- **Conta + login locais** (`lib/auth.ts`): senha só com hash PBKDF2-HMAC-SHA256
-  (120 mil iterações) + salt por conta, sessão de 7 dias com token em hash.
-  Rascunho e **relatórios arquivados** ("Meus relatórios") ficam isolados por
-  usuário no localStorage; o rascunho antigo (pré-login) migra só pra primeira conta.
-- **Privacidade por padrão**: sem backend, sem analytics, sem chamadas de rede com os dados
-  do relatório.
+- **Conta + login no servidor** (`lib/auth.ts` + `lib/banco.ts`): senha só
+  como hash scrypt com salt, sessão de 7 dias em cookie HttpOnly (no banco
+  só o hash do token). **Relatórios arquivados** ("Meus relatórios") ficam
+  na conta, isolados e sincronizados; o **rascunho** continua local neste
+  navegador, e relatórios legados migram na primeira entrada com o mesmo e-mail.
+- **Privacidade por padrão**: sem analytics; o PDF/JSON são gerados no
+  navegador e só o relatório arquivado vai pro banco da tua conta.
 
 ## Limites (de propósito)
 
 - Não é uma ferramenta oficial de ITSM/SIEM: é um gerador de documento pós-incidente.
-- Conta, rascunho e relatórios arquivados ficam em um único navegador
-  (`localStorage`, isolados por usuário); para compartilhar, exporte o JSON/PDF.
-  Quem tem acesso físico ao aparelho/devtools vê o localStorage — protege o uso
-  normal entre contas, não é cofre.
+- O rascunho fica em um único navegador (`localStorage`, isolado por
+  usuário); relatórios arquivados sincronizam pela conta. Para
+  compartilhar com outra pessoa, exporte o JSON/PDF.
 - O PDF usa fontes padrão Helvetica (sem fonte embutida customizada).
+
+## Banco de dados (gratuito) e sincronização
+
+Conta, sessão e dados por conta moram no servidor, num documento JSON
+em **Vercel Blob privado** (mesmo padrão do mini-SIEM/encurtador/uptime):
+senha só como hash scrypt com salt, sessão em cookie HttpOnly (no banco
+fica só o hash do token, 7 dias), escrita condicional por ETag com
+retry em conflito. É isso que sincroniza entre celular e PC — o
+`localStorage` só guarda preferência/rascunho e, na primeira entrada
+com o mesmo e-mail, os dados legados deste aparelho migram pro banco
+(as chaves antigas são apagadas). Sem `BLOB_READ_WRITE_TOKEN` (dev
+local), o banco cai pra arquivo em `/tmp` e o `GET /api/saude` avisa
+(`armazenamento`/`persistente`). Limite honesto: Blob não é Postgres —
+é um documento por projeto, ótimo pra escala de portfólio; sem
+recuperação de senha por e-mail.

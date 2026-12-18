@@ -1,88 +1,133 @@
 import { describe, expect, it } from "vitest";
 import {
-  AuthError, currentUser, dataKey, login, logout, migrateLegacy, register,
+  AuthError, buscarDados, coletarRelatoriosLegados, currentUser, dataKey,
+  login, logout, migrateLegacy, register, salvarDadosRemotos,
   type StorageLike,
 } from "../lib/auth";
 
-function memoryStorage(): StorageLike & { dump(): string } {
-  const map = new Map<string, string>();
+// API de mentirinha fiel: o fetch do cliente cai direto no núcleo do
+// banco (mesmo código da Vercel) com backend em memória e jar de
+// cookie — dá pra simular cold start e troca de aparelho.
+import { CONFIG_BANCO, criarBanco, type BackendBanco, type EstadoBanco } from "../lib/banco";
+
+class BackendMemoria implements BackendBanco {
+  nome = "memoria";
+  persistente = true;
+  documento: string | null = null;
+  seq = 0;
+  async carregar() {
+    return this.documento === null
+      ? null
+      : { estado: JSON.parse(this.documento) as EstadoBanco, etag: `etag-${this.seq}` };
+  }
+  async salvar(estado: EstadoBanco) {
+    this.documento = JSON.stringify(estado);
+    this.seq++;
+  }
+}
+
+function instalarApi() {
+  const backend = new BackendMemoria();
+  const banco = criarBanco(CONFIG_BANCO, backend);
+  let cookie = "";
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const resposta = await banco.processar({
+      metodo: init?.method ?? "GET",
+      rota: String(url).replace(/^\/api\//, ""),
+      corpo: init?.body ? JSON.parse(String(init.body)) : undefined,
+      cookie: cookie || null,
+    });
+    if (resposta.setCookie) {
+      cookie = resposta.setCookie.includes("Max-Age=0") ? "" : resposta.setCookie.split(";")[0];
+    }
+    return {
+      ok: resposta.status >= 200 && resposta.status < 300,
+      status: resposta.status,
+      json: async () => resposta.corpo,
+    } as Response;
+  }) as typeof fetch;
+  return { backend, trocarAparelho: () => { cookie = ""; } };
+}
+
+function memoryStorage(): StorageLike & { dump(): string; mapa: Map<string, string> } {
+  const mapa = new Map<string, string>();
   return {
-    getItem: (k) => map.get(k) ?? null,
-    setItem: (k, v) => void map.set(k, v),
-    removeItem: (k) => void map.delete(k),
-    dump: () => [...map.values()].join("\n"),
+    mapa,
+    getItem: (k) => mapa.get(k) ?? null,
+    setItem: (k, v) => void mapa.set(k, v),
+    removeItem: (k) => void mapa.delete(k),
+    dump: () => [...mapa.values()].join("\n"),
   };
 }
 
-describe("auth local (conta + login)", () => {
+describe("auth no servidor (conta + login)", () => {
   it("cria conta, entra automaticamente e nunca guarda a senha em texto puro", async () => {
-    const s = memoryStorage();
-    const user = await register(s, "Victor", "Victor@Exemplo.com", "senha-forte-123");
+    const { backend } = instalarApi();
+    const user = await register("Victor", "Victor@Exemplo.com", "senha-forte-123");
     expect(user.email).toBe("victor@exemplo.com");
-    expect(s.dump()).not.toContain("senha-forte-123");
-    expect((await currentUser(s))?.id).toBe(user.id);
+    expect(user.name).toBe("Victor");
+    expect(backend.documento).not.toContain("senha-forte-123");
+    expect((await currentUser())?.id).toBe(user.id);
   });
 
   it("rejeita e-mail duplicado, e-mail inválido e senha curta", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    await expect(register(s, "Outra", "ANA@exemplo.com", "outra-senha-123")).rejects.toThrow(AuthError);
-    await expect(register(s, "Bia", "sem-arroba", "senha-forte-123")).rejects.toThrow(/E-mail inválido/);
-    await expect(register(s, "Bia", "bia@exemplo.com", "curta")).rejects.toThrow(/8 caracteres/);
+    instalarApi();
+    await register("Ana", "ana@exemplo.com", "senha-forte-123");
+    await expect(register("Outra", "ANA@exemplo.com", "outra-senha-123")).rejects.toThrow(AuthError);
+    await expect(register("Bia", "sem-arroba", "senha-forte-123")).rejects.toThrow(/E-mail inválido/);
+    await expect(register("Bia", "bia@exemplo.com", "curta")).rejects.toThrow(/8 a 128/);
   });
 
   it("login com senha errada ou e-mail inexistente falha com erro genérico", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    await logout(s);
-    await expect(login(s, "ana@exemplo.com", "senha-errada-123")).rejects.toThrow("E-mail ou senha incorretos.");
-    await expect(login(s, "ninguem@exemplo.com", "senha-forte-123")).rejects.toThrow("E-mail ou senha incorretos.");
-    const ok = await login(s, "ana@exemplo.com", "senha-forte-123");
-    expect((await currentUser(s))?.id).toBe(ok.id);
+    instalarApi();
+    await register("Ana", "ana@exemplo.com", "senha-forte-123");
+    await logout();
+    await expect(login("ana@exemplo.com", "senha-errada-123")).rejects.toThrow("E-mail ou senha não conferem.");
+    await expect(login("ninguem@exemplo.com", "senha-errada-123")).rejects.toThrow("E-mail ou senha não conferem.");
+    expect((await login("ana@exemplo.com", "senha-forte-123")).email).toBe("ana@exemplo.com");
   });
 
-  it("sair encerra a sessão e sessão expirada não entra", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    await logout(s);
-    expect(await currentUser(s)).toBeNull();
-    await login(s, "ana@exemplo.com", "senha-forte-123");
-    const daquiA8Dias = new Date(Date.now() + 8 * 86_400_000);
-    expect(await currentUser(s, daquiA8Dias)).toBeNull();
-  });
-
-  it("salts diferentes: mesma senha em contas diferentes gera hash diferente", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "mesma-senha-123");
-    await register(s, "Bia", "bia@exemplo.com", "mesma-senha-123");
-    const hashes = [...s.dump().matchAll(/"hash":"([^"]+)"/g)].map((m) => m[1]);
-    expect(hashes).toHaveLength(2);
-    expect(hashes[0]).not.toBe(hashes[1]);
+  it("relatórios arquivados sincronizam entre aparelhos e isolam por conta", async () => {
+    const { trocarAparelho } = instalarApi();
+    await register("Ana", "ana@exemplo.com", "senha-forte-123");
+    await salvarDadosRemotos({ relatorios: [{ id: "r1", titulo: "segredo da Ana" }] });
+    await logout();
+    await register("Bia", "bia@exemplo.com", "senha-forte-456");
+    expect(await buscarDados()).toBeNull();
+    await logout();
+    trocarAparelho();
+    await login("ana@exemplo.com", "senha-forte-123");
+    expect(await buscarDados()).toEqual({ relatorios: [{ id: "r1", titulo: "segredo da Ana" }] });
   });
 });
 
-describe("isolamento de dados por usuário", () => {
-  it("cada conta lê só a própria chave namespaced", async () => {
+describe("rascunho local e migração do legado", () => {
+  it("rascunho fica em chave local isolada por usuário", () => {
     const s = memoryStorage();
-    const ana = await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    s.setItem(dataKey(ana.id, "relatorios"), JSON.stringify([{ titulo: "segredo da Ana" }]));
-    const bia = await register(s, "Bia", "bia@exemplo.com", "senha-forte-456");
-    expect(dataKey(bia.id, "relatorios")).not.toBe(dataKey(ana.id, "relatorios"));
-    expect(s.getItem(dataKey(bia.id, "relatorios"))).toBeNull();
-    s.setItem(dataKey(bia.id, "relatorios"), JSON.stringify([{ titulo: "da Bia" }]));
-    expect(s.getItem(dataKey(ana.id, "relatorios"))).toContain("segredo da Ana");
-    expect(s.getItem(dataKey(bia.id, "relatorios"))).not.toContain("Ana");
+    s.setItem(dataKey("ana", "rascunho"), "rascunho da Ana");
+    expect(dataKey("bia", "rascunho")).not.toBe(dataKey("ana", "rascunho"));
+    expect(s.getItem(dataKey("bia", "rascunho"))).toBeNull();
   });
 
-  it("dado legado (pré-login) migra só pra primeira conta e some da chave antiga", async () => {
+  it("dado legado (pré-login) migra só pra primeira conta e some da chave antiga", () => {
     const s = memoryStorage();
     s.setItem("gerador-relatorios-incidente:rascunho:v1", JSON.stringify([{ titulo: "antigo" }]));
-    const ana = await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    expect(migrateLegacy(s, "gerador-relatorios-incidente:rascunho:v1", ana.id, "relatorios")).toBe(true);
+    expect(migrateLegacy(s, "gerador-relatorios-incidente:rascunho:v1", "ana", "rascunho")).toBe(true);
     expect(s.getItem("gerador-relatorios-incidente:rascunho:v1")).toBeNull();
-    expect(s.getItem(dataKey(ana.id, "relatorios"))).toContain("antigo");
-    const bia = await register(s, "Bia", "bia@exemplo.com", "senha-forte-456");
-    expect(migrateLegacy(s, "gerador-relatorios-incidente:rascunho:v1", bia.id, "relatorios")).toBe(false);
-    expect(s.getItem(dataKey(bia.id, "relatorios"))).toBeNull();
+    expect(s.getItem(dataKey("ana", "rascunho"))).toContain("antigo");
+    expect(migrateLegacy(s, "gerador-relatorios-incidente:rascunho:v1", "bia", "rascunho")).toBe(false);
+  });
+
+  it("relatórios legados sobem pro banco e o rascunho vai pra chave nova", () => {
+    const s = memoryStorage();
+    s.setItem("gerador-relatorios-incidente:users:v1",
+      JSON.stringify([{ id: "velho1", email: "ana@exemplo.com" }]));
+    s.setItem(dataKey("velho1", "relatorios"), JSON.stringify([{ id: "r1" }]));
+    s.setItem(dataKey("velho1", "rascunho"), "meu rascunho");
+    const achados = coletarRelatoriosLegados(s, "ANA@exemplo.com", "novo1");
+    expect(achados).toEqual([{ id: "r1" }]);
+    expect(s.getItem(dataKey("novo1", "rascunho"))).toBe("meu rascunho");
+    expect(s.getItem("gerador-relatorios-incidente:users:v1")).toBeNull();
+    expect(s.getItem(dataKey("velho1", "relatorios"))).toBeNull();
   });
 });
